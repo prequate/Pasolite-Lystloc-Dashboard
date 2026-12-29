@@ -13,7 +13,7 @@ This is the instruction file for the scheduled Claude Code routine on this repos
    - `python3 run_week.py inbox/<file name>.xlsx`
    - If the output says STOPPED, do not commit anything. Report the reason in plain words.
 4. **Check the SUMMARY.** Flag any of the following in the report:
-   - forms outside 90 to 145
+   - a volume_guard entry (forms outside 60% to 140% of the last four weeks, or a day with no check-ins)
    - unparsed notes above 0
    - a gap_warning
    - any new_dropdown_values. These mean LystLoc has switched to the new drop-downs and the dashboard needs its parser update. Say so first.

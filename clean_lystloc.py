@@ -134,6 +134,17 @@ def split_notes(notes):
     ]
 
 
+# Privacy (29-Dec-2026 audit, approved by Harsh): reps sometimes type a
+# client's mobile number into the lead name or notes. The cleaned file and
+# the dashboard are public on GitHub, so any 10-digit Indian mobile number
+# is replaced before anything is written.
+PHONE_RE = re.compile(r"(?<!\d)(?:\+?91[\s-]?)?[6-9]\d{9}(?!\d)")
+
+
+def mask_phone(v):
+    return PHONE_RE.sub("[phone removed]", v) if isinstance(v, str) else v
+
+
 def clean_one(src_path, out_path, source_label):
     wb_in = openpyxl.load_workbook(src_path, data_only=True)
     ws_in = wb_in["Detailed Report"]
@@ -187,6 +198,7 @@ def clean_one(src_path, out_path, source_label):
             clean(ci_time), clean(ci_loc), clean(ci_notes),
             clean(co_time), clean(co_loc),
         ] + parsed)
+        out_rows[-1] = [mask_phone(v) for v in out_rows[-1]]
 
     # ---- write output workbook -------------------------------------------------
     wb_out = openpyxl.Workbook()

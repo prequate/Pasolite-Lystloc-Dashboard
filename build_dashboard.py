@@ -275,6 +275,15 @@ def normalize_lead_name(name):
     return " ".join(tokens).strip()
 
 
+# Privacy (29-Dec-2026 audit): same mask as clean_lystloc.py, applied again
+# here so cleaned files published before the cleaner was fixed are covered.
+PHONE_RE = re.compile(r"(?<!\d)(?:\+?91[\s-]?)?[6-9]\d{9}(?!\d)")
+
+
+def mask_phone(v):
+    return PHONE_RE.sub("[phone removed]", v) if isinstance(v, str) else v
+
+
 def parse_date_ddmmyyyy(s):
     return datetime.strptime(s.strip(), "%d-%m-%Y")
 
@@ -392,7 +401,7 @@ def build_records(cleaned_rows, seen_normalized_names):
         dt = parse_date_ddmmyyyy(str(date_str))
         wk = week_start(dt)
 
-        lead = (row.get("Lead") or "").strip()
+        lead = mask_phone((row.get("Lead") or "").strip())
         has_lead = bool(lead)
 
         is_new = None
@@ -468,7 +477,7 @@ def build_records(cleaned_rows, seen_normalized_names):
             "stage": row.get("Lead Stage") or "",
             "followUp": row.get("Next Follow-up Date") or "",
             "leadType": row.get("Type of Lead") or "",
-            "remarks": row.get("Remarks") or "",
+            "remarks": mask_phone(row.get("Remarks") or ""),
             "unnamedLead": has_lead and normalize_lead_name(lead) in PLACEHOLDER_NAMES,
         })
     return records, unnamed_count, unmapped_locations
@@ -1671,7 +1680,13 @@ const DASHBOARD_DATA = __DASHBOARD_DATA__;
   // this was removed 23-Sep-2026 per Harsh's request: a mark that resets
   // whenever the dashboard is rebuilt with a new week's data was judged not
   // useful enough to keep, so there is no persisted lead status any more.
-  function leadKey(name) { return (name || '').trim().toLowerCase(); }
+  // One name rule for every tab (29-Dec-2026 audit, approved by Harsh): the
+  // same normalisation build_dashboard.py uses for New / Existing - lower
+  // case, full stops and commas to spaces, honorifics (Ar., Er., Sir, Mr...)
+  // dropped. Before this, Overdue and the visit history used the raw name,
+  // so "Ar.manali" and "Ar. manali" were two different leads.
+  const HONORIFICS = new Set(['mr', 'mrs', 'ms', 'er', 'ar', 'sir', 'madam', 'dr', 'shri', 'smt']);
+  function leadKey(name) { return String(name || '').toLowerCase().replace(/[.,]/g, ' ').split(/\s+/).filter((t) => t && !HONORIFICS.has(t)).join(' '); }
 
   // ---- Best-effort follow-up date parser -----------------------------
   // Real LystLoc data: ~90 distinct raw values for "Next Follow-up Date"
@@ -2154,7 +2169,7 @@ const DASHBOARD_DATA = __DASHBOARD_DATA__;
 
     const latestByLead = new Map();
     records.forEach((r) => {
-      const key = r.lead.trim().toLowerCase();
+      const key = leadKey(r.lead);
       const prev = latestByLead.get(key);
       // Latest visit wins; on a same-day tie the later check-in time wins
       // (fixed 24-Sep-2026 - it used to keep the earlier same-day entry).
@@ -2259,6 +2274,16 @@ const DASHBOARD_DATA = __DASHBOARD_DATA__;
   // elsewhere on this page. Every consecutive visit pair is checked, not
   // just the latest, credited to the executive who made the promise, and
   // bucketed by the week the promise was actually kept.
+  // Kept-promise rule (29-Dec-2026 audit, approved by Harsh). A revisit is
+  // not credited as a kept follow-up when it is (a) a second form on the
+  // same day, or (b) "Met, no live requirement" again within 7 days of an
+  // earlier "Met, no live requirement". Both are re-filing, not progress.
+  // A planned revisit after 7+ days still counts, whatever the stage.
+  function notCredited(prev, next) {
+    if (prev.date === next.date) return true;
+    const gap = (new Date(next.date + 'T00:00:00') - new Date(prev.date + 'T00:00:00')) / 86400000;
+    return letters(prev.stage) === 'metnoliverequirement' && letters(next.stage) === 'metnoliverequirement' && gap <= 7;
+  }
   function computeFollowedUpOnTime(fo) {
     const f = fo || currentFilters();
     const records = DATA.records.filter((r) => r.hasLead && !r.unnamedLead && r.hasCheckinTime);
@@ -2287,6 +2312,7 @@ const DASHBOARD_DATA = __DASHBOARD_DATA__;
         const threshold = assumed ? addDays(mondayOf(dueDate), 6) : dueDate;
         const nextDate = new Date(next.date + 'T00:00:00');
         if (nextDate > threshold) continue; // came back late - not this section
+        if (notCredited(prev, next)) continue; // re-filing, not a kept promise
         const keptMonday = mondayOf(nextDate);
         const assignedWeekStart = ymd(keptMonday);
         const assignedMonth = monthLabelJS(keptMonday);
@@ -2342,8 +2368,8 @@ const DASHBOARD_DATA = __DASHBOARD_DATA__;
       if (next) {
         const nd = new Date(next.date + 'T00:00:00');
         if (nd <= due) {
-          outcome = next.date === v.date
-            ? '<span class="tag sameday" title="The next entry is on the same day. Counted as a kept follow-up.">Kept, same day</span>'
+          outcome = notCredited(v, next)
+            ? '<span class="tag sameday" title="Same-day form, or no live requirement again within 7 days. Not counted as a kept follow-up.">Revisit, not counted</span>'
             : '<span class="tag kept">Kept</span>';
         } else {
           outcome = '<span class="tag late">Late by ' + plural(Math.round((nd - due) / 86400000), 'day') + '</span>';
@@ -3840,7 +3866,21 @@ const DASHBOARD_DATA = __DASHBOARD_DATA__;
     { key: 'kept', label: 'Followed Up On Time', tone: '47,143,91', tab: 'stale' },
     { key: 'overdue', label: 'Overdue', tone: '178,58,46', tab: 'stale' },
     { key: 'missed', label: 'Missed Days', tone: '178,58,46', tab: 'nocheckin' },
+    { key: 'repeat', label: 'Repeat Forms', tone: '178,58,46', tab: 'newleads' },
   ];
+  // Repeat Forms (29-Dec-2026 audit, approved by Harsh): a form whose stage,
+  // value, timeline, follow-up, lead type and remark are all identical to
+  // the same rep's previous form. Marked once over all data, in visit order.
+  (() => {
+    const last = {};
+    DATA.records.filter((r) => r.hasLead && r.hasCheckinTime)
+      .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : minutesOf(a) - minutesOf(b)))
+      .forEach((r) => {
+        const sig = [r.stage, r.value, r.timeline, r.followUp, r.leadType, (r.remarks || '').trim().toLowerCase()].join('|');
+        r.isRepeat = last[r.exec] === sig;
+        last[r.exec] = sig;
+      });
+  })();
   let sbSort = { key: 'exec', dir: 1 };
   function withExec(exec, fn) {
     const sel = document.getElementById('execSelect'), prev = sel.value;
@@ -3853,7 +3893,8 @@ const DASHBOARD_DATA = __DASHBOARD_DATA__;
       const leads = recs.filter((r) => r.hasLead);
       return { forms: recs.length, newl: leads.filter((r) => r.isNew).length, exist: leads.filter((r) => r.isExisting).length,
         kept: computeFollowedUpOnTime().length, overdue: computeStaleCandidates().stale.length,
-        missed: noCheckinRecords().filter((r) => !r.dayType).length };
+        missed: noCheckinRecords().filter((r) => !r.dayType).length,
+        repeat: leads.filter((r) => r.isRepeat).length };
     });
   }
   function renderScoreboard() {
@@ -3924,6 +3965,7 @@ const DASHBOARD_DATA = __DASHBOARD_DATA__;
         let recs = filteredRecords();
         if (key === 'newl') recs = recs.filter((r) => r.hasLead && r.isNew);
         if (key === 'exist') recs = recs.filter((r) => r.hasLead && r.isExisting);
+        if (key === 'repeat') recs = recs.filter((r) => r.hasLead && r.isRepeat);
         n = recs.length;
         html = drawerTable(std.concat(['Lead Stage', 'Remarks']), recs.map((r) => '<tr>' + D_COLS.lead(r) + D_COLS.time(r) + D_COLS.value(r) + D_COLS.type(r) + D_COLS.loc(r) + D_COLS.tl(r) + D_COLS.fu(r) + D_COLS.sat(r) + D_COLS.rem(r) + '</tr>'));
       }

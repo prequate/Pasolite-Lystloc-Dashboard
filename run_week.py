@@ -119,6 +119,13 @@ def main():
     gap = None
     if existing and sunday > existing[-1] + timedelta(days=7):
         gap = f"weeks missing between {existing[-1]} and {monday}"
+    # Date-range check (29-Dec-2026 audit): stop if this file's dates overlap
+    # a week already loaded under another label.
+    for f in os.listdir(CLEANED_DIR):
+        if f.startswith("Pasolite_LystLoc_Checkins_Cleaned_") and f != os.path.basename(out):
+            done_sun = datetime.strptime(f[-16:-5], "%d-%b-%Y").date()
+            if done_sun - timedelta(days=6) <= hi and lo <= done_sun:
+                stop(f"dates {lo} to {hi} overlap the week already loaded as {f}")
 
     cl.clean_one(norm, out, label)
 
@@ -134,6 +141,34 @@ def main():
         if extra:
             new_values[col] = extra
     fu = Counter(str(r.get("Next Follow-up Date") or "").strip() for r in forms)
+
+    # Volume guard (29-Dec-2026 audit, replaces the fixed 90 to 145 range):
+    # compare with the average of the last four loaded weeks, and check that
+    # every day of the week has at least one check-in. A partial export
+    # shows up as missing days; a doubled one as a volume spike.
+    guard = []
+    prev = []
+    for f in sorted(os.listdir(CLEANED_DIR)):
+        if f.startswith("Pasolite_LystLoc_Checkins_Cleaned_") and f != os.path.basename(out):
+            d = datetime.strptime(f[-16:-5], "%d-%b-%Y").date()
+            if d < sunday:
+                prev.append((d, f))
+    prev = sorted(prev)[-4:]
+    if prev:
+        counts = []
+        for _, f in prev:
+            w = openpyxl.load_workbook(os.path.join(CLEANED_DIR, f), read_only=True)["LystLoc Checkins - Clean"]
+            h = [c for c in next(w.iter_rows(max_row=1, values_only=True))]
+            li = h.index("Lead")
+            counts.append(sum(1 for r in w.iter_rows(min_row=2, values_only=True) if r[li]))
+        avg = sum(counts) / len(counts)
+        if avg and not (0.6 * avg <= len(forms) <= 1.4 * avg):
+            guard.append(f"forms {len(forms)} vs last-4-week average {avg:.0f} (outside 60% to 140%)")
+    days_present = {str(r.get("Date")) for r in rows if r.get("Date")}
+    missing_days = [(monday + timedelta(days=i)).strftime("%d-%m-%Y") for i in range(7)
+                    if (monday + timedelta(days=i)).strftime("%d-%m-%Y") not in days_present]
+    if missing_days:
+        guard.append("no check-ins at all on " + ", ".join(missing_days))
 
     # The outputs folder can re-encode PNG files, which changes the embedded
     # logo. Restore the exact original bytes from the base64 copy first.
@@ -158,6 +193,7 @@ def main():
         "unparsed_notes": len(unparsed),
         "reps_with_forms": len({r['Name'] for r in forms}),
         "gap_warning": gap,
+        "volume_guard": guard or None,
         "new_dropdown_values": new_values,
         "top_follow_up_entries": fu.most_common(8),
         "cleaned_file": out,
